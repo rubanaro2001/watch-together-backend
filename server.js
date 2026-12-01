@@ -6,6 +6,7 @@ const { Server } = require('socket.io');
 
 const PORT = process.env.PORT || 5000;
 const CLIENT_ORIGIN = process.env.CLIENT_ORIGIN || '*';
+const HOST_RECONNECT_GRACE_MS = Number(process.env.HOST_RECONNECT_GRACE_MS || 60000);
 
 const app = express();
 app.set('view engine', 'ejs');
@@ -19,6 +20,8 @@ const io = new Server(server, {
     origin: CLIENT_ORIGIN,
     methods: ['GET', 'POST'],
   },
+  pingTimeout: 30000,
+  pingInterval: 15000,
 });
 
 /**
@@ -77,7 +80,29 @@ function createSystemMessage(text) {
   };
 }
 
-function removeSocketFromRoom(socket) {
+function closeRoom(roomCode, reasonMessage) {
+  const room = rooms.get(roomCode);
+  if (!room) return;
+  if (room.closeTimer) {
+    clearTimeout(room.closeTimer);
+    room.closeTimer = null;
+  }
+
+  io.to(roomCode).emit('room-closed', {
+    message: reasonMessage || 'The host ended the watch party.',
+  });
+  for (const viewerId of room.viewers) {
+    socketRoomMap.delete(viewerId);
+    const viewerSocket = io.sockets.sockets.get(viewerId);
+    if (viewerSocket) {
+      viewerSocket.leave(roomCode);
+    }
+  }
+  rooms.delete(roomCode);
+  console.log(`Room ${roomCode} closed.`);
+}
+
+function removeSocketFromRoom(socket, { immediate = false } = {}) {
   const membership = socketRoomMap.get(socket.id);
   if (!membership) return;
 
@@ -89,18 +114,25 @@ function removeSocketFromRoom(socket) {
   if (!room) return;
 
   if (role === 'host') {
-    io.to(roomCode).emit('room-closed', {
-      message: 'The host ended the watch party.',
-    });
-    for (const viewerId of room.viewers) {
-      socketRoomMap.delete(viewerId);
-      const viewerSocket = io.sockets.sockets.get(viewerId);
-      if (viewerSocket) {
-        viewerSocket.leave(roomCode);
-      }
+    if (room.hostId !== socket.id) return;
+
+    if (immediate || HOST_RECONNECT_GRACE_MS <= 0) {
+      closeRoom(roomCode, 'The host ended the watch party.');
+      return;
     }
-    rooms.delete(roomCode);
-    console.log(`Room ${roomCode} closed (host disconnected).`);
+
+    if (room.closeTimer) {
+      clearTimeout(room.closeTimer);
+    }
+    pushRoomMessage(
+      roomCode,
+      room,
+      createSystemMessage('Host refreshed or disconnected. Waiting up to 15s to reconnect...')
+    );
+    room.closeTimer = setTimeout(() => {
+      closeRoom(roomCode, 'The host ended the watch party.');
+    }, HOST_RECONNECT_GRACE_MS);
+    console.log(`Host ${socket.id} disconnected from ${roomCode}; waiting ${HOST_RECONNECT_GRACE_MS}ms for refresh/reconnect.`);
     return;
   }
 
@@ -176,7 +208,7 @@ io.on('connection', (socket) => {
         ? payload.displayName.trim().slice(0, 24)
         : 'Host';
 
-    removeSocketFromRoom(socket);
+    removeSocketFromRoom(socket, { immediate: true });
 
     const roomCode = generateUniqueRoomCode();
     if (!roomCode) {
@@ -186,8 +218,13 @@ io.on('connection', (socket) => {
       return;
     }
 
+    const hostSecret =
+      Math.random().toString(36).slice(2) + Date.now().toString(36);
+
     const room = {
       hostId: socket.id,
+      hostSecret,
+      closeTimer: null,
       viewers: new Set(),
       hasVideo: false,
       videoName: '',
@@ -208,8 +245,99 @@ io.on('connection', (socket) => {
     if (typeof callback === 'function') {
       callback({
         ok: true,
+        hostSecret,
         messages: room.messages,
         ...getRoomSummary(roomCode, room),
+      });
+    }
+  });
+
+  socket.on('rejoin-host', ({ roomCode, hostSecret, displayName, preserveVideo, videoName } = {}, callback) => {
+    const normalizedCode = typeof roomCode === 'string' ? roomCode.trim() : '';
+    if (!/^\d{4}$/.test(normalizedCode) || !hostSecret) {
+      if (typeof callback === 'function') {
+        callback({ ok: false, error: 'Room session expired.' });
+      }
+      return;
+    }
+
+    const hostName =
+      typeof displayName === 'string' && displayName.trim()
+        ? displayName.trim().slice(0, 24)
+        : 'Host';
+
+    let room = rooms.get(normalizedCode);
+
+    // If the room existed before a brief server restart or grace timeout, restore it cleanly
+    if (!room) {
+      room = {
+        hostId: socket.id,
+        hostSecret,
+        closeTimer: null,
+        viewers: new Set(),
+        hasVideo: Boolean(preserveVideo),
+        videoName: preserveVideo && typeof videoName === 'string' ? videoName : '',
+        messages: [createSystemMessage(`Room ${normalizedCode} restored.`)],
+        playbackState: {
+          isPlaying: false,
+          currentTime: 0,
+          playbackRate: 1,
+          updatedAt: Date.now(),
+        },
+      };
+      rooms.set(normalizedCode, room);
+    } else if (room.hostSecret !== hostSecret) {
+      if (typeof callback === 'function') {
+        callback({ ok: false, error: 'Room session expired.' });
+      }
+      return;
+    }
+
+    if (room.closeTimer) {
+      clearTimeout(room.closeTimer);
+      room.closeTimer = null;
+    }
+
+    room.hostId = socket.id;
+    if (!preserveVideo) {
+      room.hasVideo = false;
+      room.videoName = '';
+      room.playbackState = {
+        isPlaying: false,
+        currentTime: 0,
+        playbackRate: 1,
+        updatedAt: Date.now(),
+      };
+    } else if (typeof videoName === 'string' && videoName) {
+      room.hasVideo = true;
+      room.videoName = videoName;
+    }
+
+    socketRoomMap.set(socket.id, {
+      roomCode: normalizedCode,
+      role: 'host',
+      displayName: hostName,
+    });
+    socket.join(normalizedCode);
+
+    io.to(normalizedCode).emit('room-updated', getRoomSummary(normalizedCode, room));
+    pushRoomMessage(
+      normalizedCode,
+      room,
+      createSystemMessage(
+        preserveVideo
+          ? 'Host connection restored.'
+          : 'Host reconnected. Select a video to resume.'
+      )
+    );
+
+    console.log(`Host ${socket.id} rejoined room ${normalizedCode}`);
+    if (typeof callback === 'function') {
+      callback({
+        ok: true,
+        viewerIds: Array.from(room.viewers),
+        messages: room.messages,
+        ...getRoomSummary(normalizedCode, room),
       });
     }
   });
@@ -373,36 +501,39 @@ io.on('connection', (socket) => {
     });
   });
 
-  socket.on('webrtc-offer', ({ targetId, sdp } = {}) => {
+  socket.on('webrtc-offer', ({ targetId, sdp, epoch } = {}) => {
     if (!targetId || !sdp) return;
     io.to(targetId).emit('webrtc-offer', {
       senderId: socket.id,
       sdp,
+      epoch,
     });
   });
 
-  socket.on('webrtc-answer', ({ targetId, sdp } = {}) => {
+  socket.on('webrtc-answer', ({ targetId, sdp, epoch } = {}) => {
     if (!targetId || !sdp) return;
     io.to(targetId).emit('webrtc-answer', {
       senderId: socket.id,
       sdp,
+      epoch,
     });
   });
 
-  socket.on('webrtc-ice-candidate', ({ targetId, candidate } = {}) => {
+  socket.on('webrtc-ice-candidate', ({ targetId, candidate, epoch } = {}) => {
     if (!targetId || !candidate) return;
     io.to(targetId).emit('webrtc-ice-candidate', {
       senderId: socket.id,
       candidate,
+      epoch,
     });
   });
 
   socket.on('leave-room', () => {
-    removeSocketFromRoom(socket);
+    removeSocketFromRoom(socket, { immediate: true });
   });
 
   socket.on('disconnect', () => {
-    removeSocketFromRoom(socket);
+    removeSocketFromRoom(socket, { immediate: false });
     console.log(`Socket disconnected: ${socket.id}`);
   });
 });
