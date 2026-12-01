@@ -102,7 +102,7 @@ function formatUptime(totalSeconds) {
   return `${secs}s`;
 }
 
-app.get('/', (_req, res) => {
+function getDashboardData() {
   const roomList = [];
   let totalViewers = 0;
 
@@ -111,21 +111,32 @@ app.get('/', (_req, res) => {
     roomList.push(getRoomSummary(code, room));
   }
 
-  res.render('index', {
+  return {
     activeRooms: rooms.size,
     totalViewers,
     roomList,
+    port: PORT,
+    uptimeSeconds: Math.floor(process.uptime()),
     uptimeFormatted: formatUptime(process.uptime()),
     nodeVersion: process.version,
     checkedAt: new Date().toLocaleTimeString(),
-  });
+  };
+}
+
+app.get('/', (_req, res) => {
+  res.render('index', getDashboardData());
 });
 
 app.get('/health', (_req, res) => {
+  const data = getDashboardData();
   res.json({
     status: 'ok',
-    activeRooms: rooms.size,
-    uptimeSeconds: Math.floor(process.uptime()),
+    activeRooms: data.activeRooms,
+    totalViewers: data.totalViewers,
+    uptimeSeconds: data.uptimeSeconds,
+    uptimeFormatted: data.uptimeFormatted,
+    rooms: data.roomList,
+    checkedAt: data.checkedAt,
   });
 });
 
