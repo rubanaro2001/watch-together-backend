@@ -1,0 +1,265 @@
+const http = require('http');
+const express = require('express');
+const cors = require('cors');
+const { Server } = require('socket.io');
+
+const PORT = process.env.PORT || 5000;
+const CLIENT_ORIGIN = process.env.CLIENT_ORIGIN || '*';
+
+const app = express();
+app.use(cors({ origin: CLIENT_ORIGIN }));
+app.use(express.json());
+
+const server = http.createServer(app);
+const io = new Server(server, {
+  cors: {
+    origin: CLIENT_ORIGIN,
+    methods: ['GET', 'POST'],
+  },
+});
+
+/**
+ * Active rooms keyed by 4-digit numeric room code.
+ * Value: {
+ *   hostId: string,
+ *   viewers: Set<string>,
+ *   hasVideo: boolean,
+ *   videoName: string,
+ *   playbackState: { isPlaying: boolean, currentTime: number, playbackRate: number, updatedAt: number }
+ * }
+ */
+const rooms = new Map();
+
+/** Reverse index mapping socket.id -> { roomCode, role: 'host' | 'viewer' } */
+const socketRoomMap = new Map();
+
+function generateUniqueRoomCode() {
+  if (rooms.size >= 9000) {
+    return null;
+  }
+  let code;
+  do {
+    code = Math.floor(1000 + Math.random() * 9000).toString();
+  } while (rooms.has(code));
+  return code;
+}
+
+function getRoomSummary(roomCode, room) {
+  return {
+    roomCode,
+    viewerCount: room.viewers.size,
+    hasVideo: room.hasVideo,
+    videoName: room.videoName,
+    playbackState: room.playbackState,
+  };
+}
+
+function removeSocketFromRoom(socket) {
+  const membership = socketRoomMap.get(socket.id);
+  if (!membership) return;
+
+  const { roomCode, role } = membership;
+  socketRoomMap.delete(socket.id);
+  socket.leave(roomCode);
+
+  const room = rooms.get(roomCode);
+  if (!room) return;
+
+  if (role === 'host') {
+    io.to(roomCode).emit('room-closed', {
+      message: 'The host ended the watch party.',
+    });
+    for (const viewerId of room.viewers) {
+      socketRoomMap.delete(viewerId);
+      const viewerSocket = io.sockets.sockets.get(viewerId);
+      if (viewerSocket) {
+        viewerSocket.leave(roomCode);
+      }
+    }
+    rooms.delete(roomCode);
+    console.log(`Room ${roomCode} closed (host disconnected).`);
+    return;
+  }
+
+  room.viewers.delete(socket.id);
+  io.to(room.hostId).emit('viewer-left', {
+    viewerId: socket.id,
+    viewerCount: room.viewers.size,
+  });
+  io.to(roomCode).emit('room-updated', getRoomSummary(roomCode, room));
+  console.log(`Viewer ${socket.id} left room ${roomCode}.`);
+}
+
+app.get('/health', (_req, res) => {
+  res.json({ status: 'ok', activeRooms: rooms.size });
+});
+
+io.on('connection', (socket) => {
+  console.log(`Socket connected: ${socket.id}`);
+
+  socket.on('create-room', (callback) => {
+    removeSocketFromRoom(socket);
+
+    const roomCode = generateUniqueRoomCode();
+    if (!roomCode) {
+      if (typeof callback === 'function') {
+        callback({ ok: false, error: 'Server room capacity reached. Try again later.' });
+      }
+      return;
+    }
+
+    const room = {
+      hostId: socket.id,
+      viewers: new Set(),
+      hasVideo: false,
+      videoName: '',
+      playbackState: {
+        isPlaying: false,
+        currentTime: 0,
+        playbackRate: 1,
+        updatedAt: Date.now(),
+      },
+    };
+
+    rooms.set(roomCode, room);
+    socketRoomMap.set(socket.id, { roomCode, role: 'host' });
+    socket.join(roomCode);
+
+    console.log(`Room ${roomCode} created by host ${socket.id}`);
+    if (typeof callback === 'function') {
+      callback({ ok: true, ...getRoomSummary(roomCode, room) });
+    }
+  });
+
+  socket.on('join-room', ({ roomCode } = {}, callback) => {
+    const normalizedCode = typeof roomCode === 'string' ? roomCode.trim() : '';
+
+    if (!/^\d{4}$/.test(normalizedCode)) {
+      if (typeof callback === 'function') {
+        callback({ ok: false, error: 'Please enter a valid 4-digit room code.' });
+      }
+      return;
+    }
+
+    const room = rooms.get(normalizedCode);
+    if (!room) {
+      if (typeof callback === 'function') {
+        callback({ ok: false, error: 'Room not found. Check the 4-digit code and try again.' });
+      }
+      return;
+    }
+
+    removeSocketFromRoom(socket);
+
+    room.viewers.add(socket.id);
+    socketRoomMap.set(socket.id, { roomCode: normalizedCode, role: 'viewer' });
+    socket.join(normalizedCode);
+
+    console.log(`Viewer ${socket.id} joined room ${normalizedCode}`);
+
+    // Notify host so it creates an RTCPeerConnection offer for this viewer
+    io.to(room.hostId).emit('viewer-joined', {
+      viewerId: socket.id,
+      viewerCount: room.viewers.size,
+    });
+
+    io.to(normalizedCode).emit('room-updated', getRoomSummary(normalizedCode, room));
+
+    if (typeof callback === 'function') {
+      callback({
+        ok: true,
+        hostId: room.hostId,
+        ...getRoomSummary(normalizedCode, room),
+      });
+    }
+  });
+
+  socket.on('host-video-ready', ({ videoName } = {}) => {
+    const membership = socketRoomMap.get(socket.id);
+    if (!membership || membership.role !== 'host') return;
+
+    const room = rooms.get(membership.roomCode);
+    if (!room) return;
+
+    room.hasVideo = true;
+    room.videoName = typeof videoName === 'string' ? videoName : '';
+    room.playbackState = {
+      isPlaying: false,
+      currentTime: 0,
+      playbackRate: 1,
+      updatedAt: Date.now(),
+    };
+
+    io.to(membership.roomCode).emit('room-updated', getRoomSummary(membership.roomCode, room));
+  });
+
+  socket.on('sync-playback', ({ action, currentTime, isPlaying, playbackRate } = {}) => {
+    const membership = socketRoomMap.get(socket.id);
+    if (!membership || membership.role !== 'host') return;
+
+    const room = rooms.get(membership.roomCode);
+    if (!room) return;
+
+    room.playbackState = {
+      isPlaying: Boolean(isPlaying),
+      currentTime: Number.isFinite(currentTime) ? currentTime : 0,
+      playbackRate: Number.isFinite(playbackRate) ? playbackRate : 1,
+      updatedAt: Date.now(),
+    };
+
+    socket.to(membership.roomCode).emit('sync-playback', {
+      action: action || 'sync',
+      ...room.playbackState,
+    });
+  });
+
+  socket.on('request-stream', () => {
+    const membership = socketRoomMap.get(socket.id);
+    if (!membership || membership.role !== 'viewer') return;
+
+    const room = rooms.get(membership.roomCode);
+    if (!room) return;
+
+    io.to(room.hostId).emit('viewer-joined', {
+      viewerId: socket.id,
+      viewerCount: room.viewers.size,
+    });
+  });
+
+  socket.on('webrtc-offer', ({ targetId, sdp } = {}) => {
+    if (!targetId || !sdp) return;
+    io.to(targetId).emit('webrtc-offer', {
+      senderId: socket.id,
+      sdp,
+    });
+  });
+
+  socket.on('webrtc-answer', ({ targetId, sdp } = {}) => {
+    if (!targetId || !sdp) return;
+    io.to(targetId).emit('webrtc-answer', {
+      senderId: socket.id,
+      sdp,
+    });
+  });
+
+  socket.on('webrtc-ice-candidate', ({ targetId, candidate } = {}) => {
+    if (!targetId || !candidate) return;
+    io.to(targetId).emit('webrtc-ice-candidate', {
+      senderId: socket.id,
+      candidate,
+    });
+  });
+
+  socket.on('leave-room', () => {
+    removeSocketFromRoom(socket);
+  });
+
+  socket.on('disconnect', () => {
+    removeSocketFromRoom(socket);
+    console.log(`Socket disconnected: ${socket.id}`);
+  });
+});
+
+server.listen(PORT, () => {
+  console.log(`Watch Together signaling server running on http://localhost:${PORT}`);
+});
