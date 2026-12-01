@@ -57,11 +57,31 @@ function getRoomSummary(roomCode, room) {
   };
 }
 
+function pushRoomMessage(roomCode, room, message) {
+  room.messages.push(message);
+  if (room.messages.length > 100) {
+    room.messages.shift();
+  }
+  io.to(roomCode).emit('chat-message', message);
+}
+
+function createSystemMessage(text) {
+  return {
+    id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    senderId: 'system',
+    senderName: 'System',
+    role: 'system',
+    text,
+    type: 'system',
+    timestamp: Date.now(),
+  };
+}
+
 function removeSocketFromRoom(socket) {
   const membership = socketRoomMap.get(socket.id);
   if (!membership) return;
 
-  const { roomCode, role } = membership;
+  const { roomCode, role, displayName } = membership;
   socketRoomMap.delete(socket.id);
   socket.leave(roomCode);
 
@@ -90,6 +110,11 @@ function removeSocketFromRoom(socket) {
     viewerCount: room.viewers.size,
   });
   io.to(roomCode).emit('room-updated', getRoomSummary(roomCode, room));
+  pushRoomMessage(
+    roomCode,
+    room,
+    createSystemMessage(`${displayName || 'A viewer'} left the watch party.`)
+  );
   console.log(`Viewer ${socket.id} left room ${roomCode}.`);
 }
 
@@ -143,7 +168,14 @@ app.get('/health', (_req, res) => {
 io.on('connection', (socket) => {
   console.log(`Socket connected: ${socket.id}`);
 
-  socket.on('create-room', (callback) => {
+  socket.on('create-room', (arg1, arg2) => {
+    const callback = typeof arg1 === 'function' ? arg1 : arg2;
+    const payload = typeof arg1 === 'object' && arg1 !== null ? arg1 : {};
+    const displayName =
+      typeof payload.displayName === 'string' && payload.displayName.trim()
+        ? payload.displayName.trim().slice(0, 24)
+        : 'Host';
+
     removeSocketFromRoom(socket);
 
     const roomCode = generateUniqueRoomCode();
@@ -159,6 +191,7 @@ io.on('connection', (socket) => {
       viewers: new Set(),
       hasVideo: false,
       videoName: '',
+      messages: [createSystemMessage(`Room ${roomCode} created. Share the code to watch together.`)],
       playbackState: {
         isPlaying: false,
         currentTime: 0,
@@ -168,16 +201,20 @@ io.on('connection', (socket) => {
     };
 
     rooms.set(roomCode, room);
-    socketRoomMap.set(socket.id, { roomCode, role: 'host' });
+    socketRoomMap.set(socket.id, { roomCode, role: 'host', displayName });
     socket.join(roomCode);
 
     console.log(`Room ${roomCode} created by host ${socket.id}`);
     if (typeof callback === 'function') {
-      callback({ ok: true, ...getRoomSummary(roomCode, room) });
+      callback({
+        ok: true,
+        messages: room.messages,
+        ...getRoomSummary(roomCode, room),
+      });
     }
   });
 
-  socket.on('join-room', ({ roomCode } = {}, callback) => {
+  socket.on('join-room', ({ roomCode, displayName } = {}, callback) => {
     const normalizedCode = typeof roomCode === 'string' ? roomCode.trim() : '';
 
     if (!/^\d{4}$/.test(normalizedCode)) {
@@ -197,11 +234,20 @@ io.on('connection', (socket) => {
 
     removeSocketFromRoom(socket);
 
+    const viewerName =
+      typeof displayName === 'string' && displayName.trim()
+        ? displayName.trim().slice(0, 24)
+        : `Viewer ${room.viewers.size + 1}`;
+
     room.viewers.add(socket.id);
-    socketRoomMap.set(socket.id, { roomCode: normalizedCode, role: 'viewer' });
+    socketRoomMap.set(socket.id, {
+      roomCode: normalizedCode,
+      role: 'viewer',
+      displayName: viewerName,
+    });
     socket.join(normalizedCode);
 
-    console.log(`Viewer ${socket.id} joined room ${normalizedCode}`);
+    console.log(`Viewer ${socket.id} (${viewerName}) joined room ${normalizedCode}`);
 
     // Notify host so it creates an RTCPeerConnection offer for this viewer
     io.to(room.hostId).emit('viewer-joined', {
@@ -210,13 +256,51 @@ io.on('connection', (socket) => {
     });
 
     io.to(normalizedCode).emit('room-updated', getRoomSummary(normalizedCode, room));
+    pushRoomMessage(
+      normalizedCode,
+      room,
+      createSystemMessage(`${viewerName} joined the room.`)
+    );
 
     if (typeof callback === 'function') {
       callback({
         ok: true,
         hostId: room.hostId,
+        displayName: viewerName,
+        messages: room.messages,
         ...getRoomSummary(normalizedCode, room),
       });
+    }
+  });
+
+  socket.on('send-chat', ({ text } = {}, callback) => {
+    const membership = socketRoomMap.get(socket.id);
+    if (!membership) return;
+
+    const room = rooms.get(membership.roomCode);
+    if (!room) return;
+
+    const cleaned = typeof text === 'string' ? text.trim().slice(0, 500) : '';
+    if (!cleaned) {
+      if (typeof callback === 'function') {
+        callback({ ok: false, error: 'Message cannot be empty.' });
+      }
+      return;
+    }
+
+    const message = {
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      senderId: socket.id,
+      senderName: membership.displayName || (membership.role === 'host' ? 'Host' : 'Viewer'),
+      role: membership.role,
+      text: cleaned,
+      type: 'user',
+      timestamp: Date.now(),
+    };
+
+    pushRoomMessage(membership.roomCode, room, message);
+    if (typeof callback === 'function') {
+      callback({ ok: true, message });
     }
   });
 
