@@ -1,4 +1,5 @@
 const http = require('http');
+const path = require('path');
 const express = require('express');
 const cors = require('cors');
 const { Server } = require('socket.io');
@@ -7,6 +8,8 @@ const PORT = process.env.PORT || 5000;
 const CLIENT_ORIGIN = process.env.CLIENT_ORIGIN || '*';
 
 const app = express();
+app.set('view engine', 'ejs');
+app.set('views', path.join(__dirname, 'views'));
 app.use(cors({ origin: CLIENT_ORIGIN }));
 app.use(express.json());
 
@@ -90,8 +93,40 @@ function removeSocketFromRoom(socket) {
   console.log(`Viewer ${socket.id} left room ${roomCode}.`);
 }
 
+function formatUptime(totalSeconds) {
+  const hrs = Math.floor(totalSeconds / 3600);
+  const mins = Math.floor((totalSeconds % 3600) / 60);
+  const secs = Math.floor(totalSeconds % 60);
+  if (hrs > 0) return `${hrs}h ${mins}m ${secs}s`;
+  if (mins > 0) return `${mins}m ${secs}s`;
+  return `${secs}s`;
+}
+
+app.get('/', (_req, res) => {
+  const roomList = [];
+  let totalViewers = 0;
+
+  for (const [code, room] of rooms.entries()) {
+    totalViewers += room.viewers.size;
+    roomList.push(getRoomSummary(code, room));
+  }
+
+  res.render('index', {
+    activeRooms: rooms.size,
+    totalViewers,
+    roomList,
+    uptimeFormatted: formatUptime(process.uptime()),
+    nodeVersion: process.version,
+    checkedAt: new Date().toLocaleTimeString(),
+  });
+});
+
 app.get('/health', (_req, res) => {
-  res.json({ status: 'ok', activeRooms: rooms.size });
+  res.json({
+    status: 'ok',
+    activeRooms: rooms.size,
+    uptimeSeconds: Math.floor(process.uptime()),
+  });
 });
 
 io.on('connection', (socket) => {
