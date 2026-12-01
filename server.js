@@ -239,6 +239,23 @@ io.on('connection', (socket) => {
     io.to(membership.roomCode).emit('room-updated', getRoomSummary(membership.roomCode, room));
   });
 
+  socket.on('host-video-error', ({ message } = {}) => {
+    const membership = socketRoomMap.get(socket.id);
+    if (!membership || membership.role !== 'host') return;
+
+    const room = rooms.get(membership.roomCode);
+    if (!room) return;
+
+    room.hasVideo = false;
+    io.to(membership.roomCode).emit('room-updated', getRoomSummary(membership.roomCode, room));
+    socket.to(membership.roomCode).emit('host-video-error', {
+      message:
+        typeof message === 'string' && message
+          ? message
+          : 'Host video format is not supported by the browser.',
+    });
+  });
+
   socket.on('sync-playback', ({ action, currentTime, isPlaying, playbackRate } = {}) => {
     const membership = socketRoomMap.get(socket.id);
     if (!membership || membership.role !== 'host') return;
