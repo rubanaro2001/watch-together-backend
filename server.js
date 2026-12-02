@@ -232,6 +232,7 @@ io.on('connection', (socket) => {
       playbackState: {
         isPlaying: false,
         currentTime: 0,
+        duration: 0,
         playbackRate: 1,
         updatedAt: Date.now(),
       },
@@ -468,7 +469,7 @@ io.on('connection', (socket) => {
     });
   });
 
-  socket.on('sync-playback', ({ action, currentTime, isPlaying, playbackRate } = {}) => {
+  socket.on('sync-playback', ({ action, currentTime, duration, isPlaying, playbackRate } = {}) => {
     const membership = socketRoomMap.get(socket.id);
     if (!membership || membership.role !== 'host') return;
 
@@ -478,6 +479,10 @@ io.on('connection', (socket) => {
     room.playbackState = {
       isPlaying: Boolean(isPlaying),
       currentTime: Number.isFinite(currentTime) ? currentTime : 0,
+      duration:
+        Number.isFinite(duration) && duration > 0
+          ? duration
+          : room.playbackState?.duration || 0,
       playbackRate: Number.isFinite(playbackRate) ? playbackRate : 1,
       updatedAt: Date.now(),
     };
