@@ -1,5 +1,6 @@
 const http = require('http');
 const path = require('path');
+const crypto = require('crypto');
 const express = require('express');
 const cors = require('cors');
 const { Server } = require('socket.io');
@@ -7,12 +8,22 @@ const { Server } = require('socket.io');
 const PORT = process.env.PORT || 5000;
 const CLIENT_ORIGIN = process.env.CLIENT_ORIGIN || '*';
 const HOST_RECONNECT_GRACE_MS = Number(process.env.HOST_RECONNECT_GRACE_MS || 300000);
+const SERVER_SECRET =
+  process.env.HOST_TOKEN_SECRET || crypto.randomBytes(32).toString('hex');
 
 const app = express();
+app.disable('x-powered-by');
 app.set('view engine', 'ejs');
 app.set('views', path.join(__dirname, 'views'));
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  next();
+});
 app.use(cors({ origin: CLIENT_ORIGIN }));
-app.use(express.json());
+app.use(express.json({ limit: '16kb' }));
 
 const server = http.createServer(app);
 const io = new Server(server, {
@@ -20,6 +31,7 @@ const io = new Server(server, {
     origin: CLIENT_ORIGIN,
     methods: ['GET', 'POST'],
   },
+  maxHttpBufferSize: 64 * 1024,
   pingTimeout: 30000,
   pingInterval: 15000,
 });
@@ -39,21 +51,112 @@ const rooms = new Map();
 /** Reverse index mapping socket.id -> { roomCode, role: 'host' | 'viewer' } */
 const socketRoomMap = new Map();
 
+/** Rate-limit buckets keyed by ip/socket */
+const failedJoinAttempts = new Map();
+const createRoomAttempts = new Map();
+const chatRateBuckets = new Map();
+
+function getClientIp(socket) {
+  const fwd = socket.handshake?.headers?.['x-forwarded-for'];
+  if (typeof fwd === 'string' && fwd.trim()) {
+    return fwd.split(',')[0].trim();
+  }
+  return socket.handshake?.address || socket.id;
+}
+
+function isRateLimited(bucketMap, key, limit, windowMs) {
+  const now = Date.now();
+  const entry = bucketMap.get(key);
+  if (!entry || now > entry.resetAt) {
+    bucketMap.set(key, { count: 1, resetAt: now + windowMs });
+    return false;
+  }
+  entry.count += 1;
+  return entry.count > limit;
+}
+
+function checkRateLimitOnly(bucketMap, key, limit) {
+  const now = Date.now();
+  const entry = bucketMap.get(key);
+  if (!entry || now > entry.resetAt) return false;
+  return entry.count >= limit;
+}
+
+function recordFailure(bucketMap, key, windowMs) {
+  const now = Date.now();
+  const entry = bucketMap.get(key);
+  if (!entry || now > entry.resetAt) {
+    bucketMap.set(key, { count: 1, resetAt: now + windowMs });
+    return;
+  }
+  entry.count += 1;
+}
+
+function sanitizeLabel(value, fallback, maxLen = 24) {
+  if (typeof value !== 'string') return fallback;
+  const cleaned = value.replace(/[\u0000-\u001F\u007F]/g, '').trim().slice(0, maxLen);
+  return cleaned || fallback;
+}
+
+function issueHostSecret(roomCode) {
+  const nonce = crypto.randomBytes(16).toString('hex');
+  const sig = crypto
+    .createHmac('sha256', SERVER_SECRET)
+    .update(`${roomCode}:${nonce}`)
+    .digest('hex');
+  return `${nonce}.${sig}`;
+}
+
+function verifyHostSecret(roomCode, candidateSecret) {
+  if (typeof candidateSecret !== 'string') return false;
+  const parts = candidateSecret.split('.');
+  if (parts.length !== 2) return false;
+  const [nonce, sig] = parts;
+  if (!/^[a-f0-9]{32}$/.test(nonce) || !/^[a-f0-9]{64}$/.test(sig)) return false;
+
+  const expectedSig = crypto
+    .createHmac('sha256', SERVER_SECRET)
+    .update(`${roomCode}:${nonce}`)
+    .digest('hex');
+
+  const sigBuf = Buffer.from(sig, 'hex');
+  const expectedBuf = Buffer.from(expectedSig, 'hex');
+  if (sigBuf.length !== expectedBuf.length) return false;
+  return crypto.timingSafeEqual(sigBuf, expectedBuf);
+}
+
 function generateUniqueRoomCode() {
   if (rooms.size >= 9000) {
     return null;
   }
   let code;
   do {
-    code = Math.floor(1000 + Math.random() * 9000).toString();
+    code = crypto.randomInt(1000, 10000).toString();
   } while (rooms.has(code));
   return code;
 }
 
 function getRoomSummary(roomCode, room) {
+  const hostMembership = socketRoomMap.get(room.hostId);
+  const hostName = hostMembership?.displayName || room.hostName || 'Host';
+  const participants = [
+    { id: room.hostId, name: hostName, role: 'host' },
+  ];
+
+  for (const viewerId of room.viewers) {
+    const viewerMembership = socketRoomMap.get(viewerId);
+    participants.push({
+      id: viewerId,
+      name: viewerMembership?.displayName || 'Viewer',
+      role: 'viewer',
+    });
+  }
+
   return {
     roomCode,
     viewerCount: room.viewers.size,
+    participants,
+    isLocked: Boolean(room.isLocked),
     hasVideo: room.hasVideo,
     videoName: room.videoName,
     playbackState: room.playbackState,
@@ -160,18 +263,7 @@ function formatUptime(totalSeconds) {
 }
 
 function getDashboardData() {
-  const roomList = [];
-  let totalViewers = 0;
-
-  for (const [code, room] of rooms.entries()) {
-    totalViewers += room.viewers.size;
-    roomList.push(getRoomSummary(code, room));
-  }
-
   return {
-    activeRooms: rooms.size,
-    totalViewers,
-    roomList,
     port: PORT,
     uptimeSeconds: Math.floor(process.uptime()),
     uptimeFormatted: formatUptime(process.uptime()),
@@ -188,25 +280,27 @@ app.get('/health', (_req, res) => {
   const data = getDashboardData();
   res.json({
     status: 'ok',
-    activeRooms: data.activeRooms,
-    totalViewers: data.totalViewers,
     uptimeSeconds: data.uptimeSeconds,
     uptimeFormatted: data.uptimeFormatted,
-    rooms: data.roomList,
     checkedAt: data.checkedAt,
   });
 });
 
 io.on('connection', (socket) => {
-  console.log(`Socket connected: ${socket.id}`);
+  const clientIp = getClientIp(socket);
 
   socket.on('create-room', (arg1, arg2) => {
     const callback = typeof arg1 === 'function' ? arg1 : arg2;
     const payload = typeof arg1 === 'object' && arg1 !== null ? arg1 : {};
-    const displayName =
-      typeof payload.displayName === 'string' && payload.displayName.trim()
-        ? payload.displayName.trim().slice(0, 24)
-        : 'Host';
+
+    if (isRateLimited(createRoomAttempts, clientIp, 12, 60000)) {
+      if (typeof callback === 'function') {
+        callback({ ok: false, error: 'Too many room creation requests. Please wait a minute.' });
+      }
+      return;
+    }
+
+    const displayName = sanitizeLabel(payload.displayName, 'Host', 24);
 
     removeSocketFromRoom(socket, { immediate: true });
 
@@ -218,17 +312,18 @@ io.on('connection', (socket) => {
       return;
     }
 
-    const hostSecret =
-      Math.random().toString(36).slice(2) + Date.now().toString(36);
+    const hostSecret = issueHostSecret(roomCode);
 
     const room = {
       hostId: socket.id,
+      hostName: displayName,
       hostSecret,
+      isLocked: false,
       closeTimer: null,
       viewers: new Set(),
       hasVideo: false,
       videoName: '',
-      messages: [createSystemMessage(`Room ${roomCode} created. Share the code to watch together.`)],
+      messages: [createSystemMessage(`Room ${roomCode} created. Share the code privately to watch together.`)],
       playbackState: {
         isPlaying: false,
         currentTime: 0,
@@ -242,7 +337,6 @@ io.on('connection', (socket) => {
     socketRoomMap.set(socket.id, { roomCode, role: 'host', displayName });
     socket.join(roomCode);
 
-    console.log(`Room ${roomCode} created by host ${socket.id}`);
     if (typeof callback === 'function') {
       callback({
         ok: true,
@@ -255,33 +349,34 @@ io.on('connection', (socket) => {
 
   socket.on('rejoin-host', ({ roomCode, hostSecret, displayName, preserveVideo, videoName } = {}, callback) => {
     const normalizedCode = typeof roomCode === 'string' ? roomCode.trim() : '';
-    if (!/^\d{4}$/.test(normalizedCode) || !hostSecret) {
+    if (!/^\d{4}$/.test(normalizedCode) || !verifyHostSecret(normalizedCode, hostSecret)) {
       if (typeof callback === 'function') {
         callback({ ok: false, error: 'Room session expired.' });
       }
       return;
     }
 
-    const hostName =
-      typeof displayName === 'string' && displayName.trim()
-        ? displayName.trim().slice(0, 24)
-        : 'Host';
+    const hostName = sanitizeLabel(displayName, 'Host', 24);
+    const safeVideoName = sanitizeLabel(videoName, '', 140);
 
     let room = rooms.get(normalizedCode);
 
-    // If the room existed before a brief server restart or grace timeout, restore it cleanly
+    // Only restore if the HMAC-signed hostSecret was genuinely issued by this server
     if (!room) {
       room = {
         hostId: socket.id,
+        hostName,
         hostSecret,
+        isLocked: false,
         closeTimer: null,
         viewers: new Set(),
         hasVideo: Boolean(preserveVideo),
-        videoName: preserveVideo && typeof videoName === 'string' ? videoName : '',
+        videoName: preserveVideo ? safeVideoName : '',
         messages: [createSystemMessage(`Room ${normalizedCode} restored.`)],
         playbackState: {
           isPlaying: false,
           currentTime: 0,
+          duration: 0,
           playbackRate: 1,
           updatedAt: Date.now(),
         },
@@ -300,18 +395,20 @@ io.on('connection', (socket) => {
     }
 
     room.hostId = socket.id;
+    room.hostName = hostName;
     if (!preserveVideo) {
       room.hasVideo = false;
       room.videoName = '';
       room.playbackState = {
         isPlaying: false,
         currentTime: 0,
+        duration: 0,
         playbackRate: 1,
         updatedAt: Date.now(),
       };
-    } else if (typeof videoName === 'string' && videoName) {
+    } else if (safeVideoName) {
       room.hasVideo = true;
-      room.videoName = videoName;
+      room.videoName = safeVideoName;
     }
 
     socketRoomMap.set(socket.id, {
@@ -332,7 +429,6 @@ io.on('connection', (socket) => {
       )
     );
 
-    console.log(`Host ${socket.id} rejoined room ${normalizedCode}`);
     if (typeof callback === 'function') {
       callback({
         ok: true,
@@ -344,9 +440,20 @@ io.on('connection', (socket) => {
   });
 
   socket.on('join-room', ({ roomCode, displayName } = {}, callback) => {
+    if (checkRateLimitOnly(failedJoinAttempts, clientIp, 5)) {
+      if (typeof callback === 'function') {
+        callback({
+          ok: false,
+          error: 'Too many invalid room attempts. Please wait 60 seconds.',
+        });
+      }
+      return;
+    }
+
     const normalizedCode = typeof roomCode === 'string' ? roomCode.trim() : '';
 
     if (!/^\d{4}$/.test(normalizedCode)) {
+      recordFailure(failedJoinAttempts, clientIp, 60000);
       if (typeof callback === 'function') {
         callback({ ok: false, error: 'Please enter a valid 4-digit room code.' });
       }
@@ -355,18 +462,28 @@ io.on('connection', (socket) => {
 
     const room = rooms.get(normalizedCode);
     if (!room) {
+      recordFailure(failedJoinAttempts, clientIp, 60000);
       if (typeof callback === 'function') {
         callback({ ok: false, error: 'Room not found. Check the 4-digit code and try again.' });
       }
       return;
     }
 
+    if (room.isLocked) {
+      if (typeof callback === 'function') {
+        callback({ ok: false, error: 'This room is locked by the host.' });
+      }
+      return;
+    }
+
+    failedJoinAttempts.delete(clientIp);
     removeSocketFromRoom(socket);
 
-    const viewerName =
-      typeof displayName === 'string' && displayName.trim()
-        ? displayName.trim().slice(0, 24)
-        : `Viewer ${room.viewers.size + 1}`;
+    const viewerName = sanitizeLabel(
+      displayName,
+      `Viewer ${room.viewers.size + 1}`,
+      24
+    );
 
     room.viewers.add(socket.id);
     socketRoomMap.set(socket.id, {
@@ -375,8 +492,6 @@ io.on('connection', (socket) => {
       displayName: viewerName,
     });
     socket.join(normalizedCode);
-
-    console.log(`Viewer ${socket.id} (${viewerName}) joined room ${normalizedCode}`);
 
     // Notify host so it creates an RTCPeerConnection offer for this viewer
     io.to(room.hostId).emit('viewer-joined', {
@@ -402,14 +517,73 @@ io.on('connection', (socket) => {
     }
   });
 
+  socket.on('toggle-room-lock', ({ locked } = {}) => {
+    const membership = socketRoomMap.get(socket.id);
+    if (!membership || membership.role !== 'host') return;
+
+    const room = rooms.get(membership.roomCode);
+    if (!room || room.hostId !== socket.id) return;
+
+    room.isLocked = typeof locked === 'boolean' ? locked : !room.isLocked;
+    io.to(membership.roomCode).emit('room-updated', getRoomSummary(membership.roomCode, room));
+    pushRoomMessage(
+      membership.roomCode,
+      room,
+      createSystemMessage(
+        room.isLocked
+          ? 'Room locked by host. No new joiners allowed.'
+          : 'Room unlocked by host.'
+      )
+    );
+  });
+
+  socket.on('kick-viewer', ({ viewerId } = {}) => {
+    const membership = socketRoomMap.get(socket.id);
+    if (!membership || membership.role !== 'host' || !viewerId) return;
+
+    const room = rooms.get(membership.roomCode);
+    if (!room || room.hostId !== socket.id || !room.viewers.has(viewerId)) return;
+
+    const targetMembership = socketRoomMap.get(viewerId);
+    const targetName = targetMembership?.displayName || 'Viewer';
+    room.viewers.delete(viewerId);
+    socketRoomMap.delete(viewerId);
+
+    const targetSocket = io.sockets.sockets.get(viewerId);
+    if (targetSocket) {
+      targetSocket.leave(membership.roomCode);
+      targetSocket.emit('room-closed', {
+        message: 'You were removed from the watch party by the host.',
+      });
+    }
+
+    io.to(room.hostId).emit('viewer-left', {
+      viewerId,
+      viewerCount: room.viewers.size,
+    });
+    io.to(membership.roomCode).emit('room-updated', getRoomSummary(membership.roomCode, room));
+    pushRoomMessage(
+      membership.roomCode,
+      room,
+      createSystemMessage(`${targetName} was removed by the host.`)
+    );
+  });
+
   socket.on('send-chat', ({ text } = {}, callback) => {
     const membership = socketRoomMap.get(socket.id);
     if (!membership) return;
 
+    if (isRateLimited(chatRateBuckets, socket.id, 25, 10000)) {
+      if (typeof callback === 'function') {
+        callback({ ok: false, error: 'Slow down—sending too many messages.' });
+      }
+      return;
+    }
+
     const room = rooms.get(membership.roomCode);
     if (!room) return;
 
-    const cleaned = typeof text === 'string' ? text.trim().slice(0, 500) : '';
+    const cleaned = sanitizeLabel(text, '', 500);
     if (!cleaned) {
       if (typeof callback === 'function') {
         callback({ ok: false, error: 'Message cannot be empty.' });
@@ -418,7 +592,7 @@ io.on('connection', (socket) => {
     }
 
     const message = {
-      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      id: `${Date.now()}-${crypto.randomBytes(4).toString('hex')}`,
       senderId: socket.id,
       senderName: membership.displayName || (membership.role === 'host' ? 'Host' : 'Viewer'),
       role: membership.role,
@@ -508,6 +682,17 @@ io.on('connection', (socket) => {
 
   socket.on('webrtc-offer', ({ targetId, sdp, epoch } = {}) => {
     if (!targetId || !sdp) return;
+    const sender = socketRoomMap.get(socket.id);
+    const target = socketRoomMap.get(targetId);
+    if (
+      !sender ||
+      !target ||
+      sender.roomCode !== target.roomCode ||
+      sender.role !== 'host' ||
+      target.role !== 'viewer'
+    ) {
+      return;
+    }
     io.to(targetId).emit('webrtc-offer', {
       senderId: socket.id,
       sdp,
@@ -517,6 +702,17 @@ io.on('connection', (socket) => {
 
   socket.on('webrtc-answer', ({ targetId, sdp, epoch } = {}) => {
     if (!targetId || !sdp) return;
+    const sender = socketRoomMap.get(socket.id);
+    const target = socketRoomMap.get(targetId);
+    if (
+      !sender ||
+      !target ||
+      sender.roomCode !== target.roomCode ||
+      sender.role !== 'viewer' ||
+      target.role !== 'host'
+    ) {
+      return;
+    }
     io.to(targetId).emit('webrtc-answer', {
       senderId: socket.id,
       sdp,
@@ -526,6 +722,11 @@ io.on('connection', (socket) => {
 
   socket.on('webrtc-ice-candidate', ({ targetId, candidate, epoch } = {}) => {
     if (!targetId || !candidate) return;
+    const sender = socketRoomMap.get(socket.id);
+    const target = socketRoomMap.get(targetId);
+    if (!sender || !target || sender.roomCode !== target.roomCode) {
+      return;
+    }
     io.to(targetId).emit('webrtc-ice-candidate', {
       senderId: socket.id,
       candidate,
@@ -534,12 +735,13 @@ io.on('connection', (socket) => {
   });
 
   socket.on('leave-room', () => {
+    chatRateBuckets.delete(socket.id);
     removeSocketFromRoom(socket, { immediate: true });
   });
 
   socket.on('disconnect', () => {
+    chatRateBuckets.delete(socket.id);
     removeSocketFromRoom(socket, { immediate: false });
-    console.log(`Socket disconnected: ${socket.id}`);
   });
 });
 

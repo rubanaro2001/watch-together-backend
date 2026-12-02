@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Watch Together — Backend Dashboard</title>
+    <title>Watch Together — Backend Status</title>
     <style>
       * {
         box-sizing: border-box;
@@ -21,7 +21,7 @@
 
       .container {
         width: 100%;
-        max-width: 920px;
+        max-width: 780px;
         margin: 0 auto;
       }
 
@@ -31,7 +31,6 @@
         border-radius: 20px;
         padding: 28px 30px;
         box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
-        backdrop-filter: blur(12px);
       }
 
       .topbar {
@@ -43,24 +42,6 @@
         padding-bottom: 22px;
         border-bottom: 1px solid rgba(255, 255, 255, 0.08);
         margin-bottom: 24px;
-      }
-
-      .brand {
-        display: flex;
-        align-items: center;
-        gap: 14px;
-      }
-
-      .brand-icon {
-        width: 46px;
-        height: 46px;
-        border-radius: 14px;
-        background: linear-gradient(135deg, #6366f1, #4f46e5);
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        font-size: 1.35rem;
-        box-shadow: 0 10px 24px rgba(79, 70, 229, 0.38);
       }
 
       .brand h1 {
@@ -126,7 +107,7 @@
         display: grid;
         grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
         gap: 14px;
-        margin-bottom: 26px;
+        margin-bottom: 24px;
       }
 
       .stat-card {
@@ -145,7 +126,7 @@
       }
 
       .stat-value {
-        font-size: 1.55rem;
+        font-size: 1.35rem;
         font-weight: 700;
         color: #ffffff;
       }
@@ -156,131 +137,19 @@
         color: #64748b;
       }
 
-      .section-header {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        flex-wrap: wrap;
-        gap: 10px;
-        margin-bottom: 12px;
-      }
-
-      .section-title {
-        margin: 0;
-        font-size: 1rem;
-        font-weight: 600;
-        color: #e2e8f0;
-      }
-
-      .live-note {
-        font-size: 0.8rem;
-        color: #94a3b8;
-      }
-
-      .panel {
-        background: rgba(10, 14, 23, 0.85);
-        border: 1px solid rgba(255, 255, 255, 0.08);
+      .privacy-notice {
+        background: rgba(99, 102, 241, 0.1);
+        border: 1px solid rgba(99, 102, 241, 0.28);
         border-radius: 14px;
-        overflow: hidden;
-        margin-bottom: 24px;
-      }
-
-      .room-table {
-        width: 100%;
-        border-collapse: collapse;
-        font-size: 0.9rem;
-      }
-
-      .room-table th {
-        text-align: left;
-        padding: 12px 16px;
-        font-size: 0.75rem;
-        text-transform: uppercase;
-        letter-spacing: 0.06em;
-        color: #94a3b8;
-        background: rgba(255, 255, 255, 0.03);
-        border-bottom: 1px solid rgba(255, 255, 255, 0.07);
-      }
-
-      .room-table td {
-        padding: 13px 16px;
-        border-bottom: 1px solid rgba(255, 255, 255, 0.05);
-        color: #e2e8f0;
-      }
-
-      .room-table tr:last-child td {
-        border-bottom: none;
-      }
-
-      .code-badge {
-        display: inline-block;
-        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas,
-          monospace;
-        font-weight: 700;
-        letter-spacing: 0.14em;
-        padding: 4px 10px;
-        border-radius: 8px;
-        background: rgba(99, 102, 241, 0.16);
-        border: 1px solid rgba(99, 102, 241, 0.35);
-        color: #c7d2fe;
-      }
-
-      .state-badge {
-        display: inline-block;
-        padding: 4px 10px;
-        border-radius: 999px;
-        font-size: 0.75rem;
-        font-weight: 600;
-      }
-
-      .state-playing {
-        background: rgba(34, 197, 94, 0.16);
-        color: #86efac;
-      }
-
-      .state-paused {
-        background: rgba(245, 158, 11, 0.18);
-        color: #fcd34d;
-      }
-
-      .state-waiting {
-        background: rgba(148, 163, 184, 0.16);
+        padding: 16px 18px;
+        margin-bottom: 22px;
+        font-size: 0.88rem;
+        line-height: 1.55;
         color: #cbd5e1;
       }
 
-      .empty-state {
-        padding: 28px 20px;
-        text-align: center;
-        color: #64748b;
-        font-size: 0.92rem;
-      }
-
-      .endpoints-grid {
-        display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-        gap: 12px;
-        margin-bottom: 24px;
-      }
-
-      .endpoint-item {
-        background: rgba(255, 255, 255, 0.03);
-        border: 1px solid rgba(255, 255, 255, 0.07);
-        border-radius: 12px;
-        padding: 12px 14px;
-        font-size: 0.84rem;
-      }
-
-      .endpoint-item code {
-        display: block;
-        color: #a5b4fc;
-        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas,
-          monospace;
-        margin-bottom: 4px;
-        font-weight: 600;
-      }
-
-      .endpoint-item span {
-        color: #94a3b8;
+      .privacy-notice strong {
+        color: #ffffff;
       }
 
       .footer {
@@ -325,16 +194,6 @@
         font-size: 0.8rem;
         color: #64748b;
       }
-
-      @media (max-width: 640px) {
-        .hero-card {
-          padding: 20px 18px;
-        }
-        .room-table th:nth-child(3),
-        .room-table td:nth-child(3) {
-          display: none;
-        }
-      }
     </style>
   </head>
   <body>
@@ -342,11 +201,8 @@
       <div class="hero-card">
         <div class="topbar">
           <div class="brand">
-            <div class="brand-icon">▶</div>
-            <div>
-              <h1>Watch Together Backend</h1>
-              <p>Express + Socket.io WebRTC Signaling Server</p>
-            </div>
+            <h1>Watch Together Signaling Server</h1>
+            <p>Private Peer-to-Peer WebRTC Relay</p>
           </div>
           <div id="status-pill" class="status-pill">
             <span class="pulse-dot"></span>
@@ -356,16 +212,6 @@
 
         <div class="stats-grid">
           <div class="stat-card">
-            <div class="stat-label">Active Rooms</div>
-            <div id="active-rooms" class="stat-value"><%= activeRooms %></div>
-            <div class="stat-sub">4-digit live rooms</div>
-          </div>
-          <div class="stat-card">
-            <div class="stat-label">Connected Viewers</div>
-            <div id="total-viewers" class="stat-value"><%= totalViewers %></div>
-            <div class="stat-sub">Across all rooms</div>
-          </div>
-          <div class="stat-card">
             <div class="stat-label">Server Uptime</div>
             <div id="uptime-value" class="stat-value"><%= uptimeFormatted %></div>
             <div class="stat-sub">Port <%= port %></div>
@@ -373,74 +219,25 @@
           <div class="stat-card">
             <div class="stat-label">Node Runtime</div>
             <div class="stat-value"><%= nodeVersion %></div>
-            <div class="stat-sub">WebRTC Signaling Ready</div>
+            <div class="stat-sub">HMAC + Rate Limit Active</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">Media Privacy</div>
+            <div class="stat-value">P2P DTLS-SRTP</div>
+            <div class="stat-sub">Zero video stored on server</div>
           </div>
         </div>
 
-        <div class="section-header">
-          <h2 class="section-title">Active Watch Rooms</h2>
-          <span class="live-note">Auto-refreshing every 3s</span>
-        </div>
-
-        <div class="panel" id="rooms-panel">
-          <% if (roomList.length === 0) { %>
-            <div class="empty-state">
-              No active watch rooms right now. Create a room from the frontend to see it live here.
-            </div>
-          <% } else { %>
-            <table class="room-table">
-              <thead>
-                <tr>
-                  <th>Room Code</th>
-                  <th>Status</th>
-                  <th>Media File</th>
-                  <th>Viewers</th>
-                </tr>
-              </thead>
-              <tbody>
-                <% roomList.forEach(function (room) { %>
-                  <tr>
-                    <td><span class="code-badge"><%= room.roomCode %></span></td>
-                    <td>
-                      <% if (!room.hasVideo) { %>
-                        <span class="state-badge state-waiting">Waiting for Video</span>
-                      <% } else if (room.playbackState && room.playbackState.isPlaying) { %>
-                        <span class="state-badge state-playing">Playing</span>
-                      <% } else { %>
-                        <span class="state-badge state-paused">Paused</span>
-                      <% } %>
-                    </td>
-                    <td><%= room.videoName || '—' %></td>
-                    <td><%= room.viewerCount %></td>
-                  </tr>
-                <% }); %>
-              </tbody>
-            </table>
-          <% } %>
-        </div>
-
-        <div class="section-header">
-          <h2 class="section-title">Server Endpoints</h2>
-        </div>
-        <div class="endpoints-grid">
-          <div class="endpoint-item">
-            <code>GET /</code>
-            <span>EJS live backend status dashboard</span>
-          </div>
-          <div class="endpoint-item">
-            <code>GET /health</code>
-            <span>JSON health &amp; active rooms summary</span>
-          </div>
-          <div class="endpoint-item">
-            <code>WS /socket.io</code>
-            <span>WebRTC offer, answer, ICE &amp; sync events</span>
-          </div>
+        <div class="privacy-notice">
+          <strong>Privacy Protection Enabled:</strong> Active room codes, media filenames,
+          participant names, and chat messages are strictly private and never exposed on
+          public status endpoints.
         </div>
 
         <div class="footer">
           <div class="btn-row">
             <button type="button" class="btn btn-primary" onclick="refreshStatus()">
-              Refresh Now
+              Refresh Status
             </button>
             <a href="/health" class="btn btn-secondary" target="_blank" rel="noreferrer">
               Open /health JSON
@@ -452,49 +249,6 @@
     </div>
 
     <script>
-      function escapeHtml(str) {
-        return String(str)
-          .replace(/&/g, '&amp;')
-          .replace(/</g, '&lt;')
-          .replace(/>/g, '&gt;')
-          .replace(/"/g, '&quot;');
-      }
-
-      function renderRooms(rooms) {
-        var panel = document.getElementById('rooms-panel');
-        if (!rooms || rooms.length === 0) {
-          panel.innerHTML =
-            '<div class="empty-state">No active watch rooms right now. Create a room from the frontend to see it live here.</div>';
-          return;
-        }
-
-        var rows = rooms
-          .map(function (room) {
-            var badge = '<span class="state-badge state-waiting">Waiting for Video</span>';
-            if (room.hasVideo) {
-              if (room.playbackState && room.playbackState.isPlaying) {
-                badge = '<span class="state-badge state-playing">Playing</span>';
-              } else {
-                badge = '<span class="state-badge state-paused">Paused</span>';
-              }
-            }
-            return (
-              '<tr>' +
-              '<td><span class="code-badge">' + escapeHtml(room.roomCode) + '</span></td>' +
-              '<td>' + badge + '</td>' +
-              '<td>' + escapeHtml(room.videoName || '—') + '</td>' +
-              '<td>' + escapeHtml(room.viewerCount) + '</td>' +
-              '</tr>'
-            );
-          })
-          .join('');
-
-        panel.innerHTML =
-          '<table class="room-table">' +
-          '<thead><tr><th>Room Code</th><th>Status</th><th>Media File</th><th>Viewers</th></tr></thead>' +
-          '<tbody>' + rows + '</tbody></table>';
-      }
-
       async function refreshStatus() {
         var pill = document.getElementById('status-pill');
         var statusText = document.getElementById('status-text');
@@ -505,18 +259,15 @@
 
           pill.classList.remove('offline');
           statusText.textContent = 'SERVER RUNNING';
-          document.getElementById('active-rooms').textContent = data.activeRooms;
-          document.getElementById('total-viewers').textContent = data.totalViewers;
           document.getElementById('uptime-value').textContent = data.uptimeFormatted;
           document.getElementById('checked-at').textContent = 'Last checked: ' + data.checkedAt;
-          renderRooms(data.rooms);
         } catch (err) {
           pill.classList.add('offline');
           statusText.textContent = 'OFFLINE';
         }
       }
 
-      setInterval(refreshStatus, 3000);
+      setInterval(refreshStatus, 5000);
     </script>
   </body>
 </html>
