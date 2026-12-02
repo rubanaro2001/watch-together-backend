@@ -51,10 +51,71 @@ const rooms = new Map();
 /** Reverse index mapping socket.id -> { roomCode, role: 'host' | 'viewer' } */
 const socketRoomMap = new Map();
 
-/** Rate-limit buckets keyed by ip/socket */
+/** Rate-limit buckets keyed by ip/socket/phone */
 const failedJoinAttempts = new Map();
 const createRoomAttempts = new Map();
 const chatRateBuckets = new Map();
+const otpRequestIpBuckets = new Map();
+const otpRequestPhoneBuckets = new Map();
+
+/** Active OTP challenges keyed by challengeId (5 min TTL, single-use) */
+const otpChallenges = new Map();
+const OTP_TTL_MS = 5 * 60 * 1000;
+const OTP_MAX_ATTEMPTS = 5;
+
+function getHttpClientIp(req) {
+  const fwd = req.headers?.['x-forwarded-for'];
+  if (typeof fwd === 'string' && fwd.trim()) {
+    return fwd.split(',')[0].trim();
+  }
+  return req.ip || req.socket?.remoteAddress || 'unknown';
+}
+
+function normalizePhoneInput(rawPhone) {
+  if (typeof rawPhone !== 'string') return '';
+  const trimmed = rawPhone.trim();
+  const hasPlus = trimmed.startsWith('+');
+  const digits = trimmed.replace(/\D/g, '');
+  if (digits.length < 10 || digits.length > 15) return '';
+  if (!hasPlus && digits.length === 10) {
+    return `+91${digits}`;
+  }
+  return `+${digits}`;
+}
+
+function maskPhoneNumber(normalizedPhone) {
+  if (!normalizedPhone || normalizedPhone.length < 6) return normalizedPhone;
+  const tail = normalizedPhone.slice(-4);
+  const prefix = normalizedPhone.slice(0, Math.min(3, normalizedPhone.length - 4));
+  return `${prefix} ****${tail}`;
+}
+
+function hashOtpCode(challengeId, otpCode) {
+  return crypto
+    .createHmac('sha256', SERVER_SECRET)
+    .update(`${challengeId}:${otpCode}`)
+    .digest('hex');
+}
+
+function issueAuthToken(normalizedPhone) {
+  const payload = Buffer.from(
+    JSON.stringify({ phone: normalizedPhone, iat: Date.now() })
+  ).toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', SERVER_SECRET)
+    .update(payload)
+    .digest('hex');
+  return `${payload}.${sig}`;
+}
+
+function purgeExpiredOtpChallenges() {
+  const now = Date.now();
+  for (const [id, entry] of otpChallenges.entries()) {
+    if (now > entry.expiresAt) {
+      otpChallenges.delete(id);
+    }
+  }
+}
 
 function getClientIp(socket) {
   const fwd = socket.handshake?.headers?.['x-forwarded-for'];
@@ -283,6 +344,151 @@ app.get('/health', (_req, res) => {
     uptimeSeconds: data.uptimeSeconds,
     uptimeFormatted: data.uptimeFormatted,
     checkedAt: data.checkedAt,
+  });
+});
+
+app.post('/api/auth/request-otp', async (req, res) => {
+  purgeExpiredOtpChallenges();
+
+  const clientIp = getHttpClientIp(req);
+  if (isRateLimited(otpRequestIpBuckets, clientIp, 10, 300000)) {
+    return res.status(429).json({
+      ok: false,
+      error: 'Too many OTP requests from this network. Please wait a few minutes.',
+    });
+  }
+
+  const normalizedPhone = normalizePhoneInput(req.body?.phone);
+  if (!normalizedPhone) {
+    return res.status(400).json({
+      ok: false,
+      error: 'Please enter a valid mobile number (10 to 15 digits).',
+    });
+  }
+
+  if (isRateLimited(otpRequestPhoneBuckets, normalizedPhone, 5, 300000)) {
+    return res.status(429).json({
+      ok: false,
+      error: 'OTP limit reached for this number. Please try again in 5 minutes.',
+    });
+  }
+
+  const challengeId = crypto.randomBytes(16).toString('hex');
+  const otpCode = crypto.randomInt(100000, 1000000).toString();
+  const codeHash = hashOtpCode(challengeId, otpCode);
+  otpChallenges.set(challengeId, {
+    phone: normalizedPhone,
+    codeHash,
+    attempts: 0,
+    expiresAt: Date.now() + OTP_TTL_MS,
+  });
+
+  const webhookUrl = process.env.SMS_WEBHOOK_URL;
+  if (webhookUrl) {
+    try {
+      const hookRes = await fetch(webhookUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ phone: normalizedPhone, otp: otpCode }),
+      });
+      if (!hookRes.ok) {
+        otpChallenges.delete(challengeId);
+        return res.status(502).json({
+          ok: false,
+          error: 'Could not deliver OTP SMS right now. Please try again.',
+        });
+      }
+      return res.json({
+        ok: true,
+        challengeId,
+        phone: normalizedPhone,
+        maskedPhone: maskPhoneNumber(normalizedPhone),
+        expiresInSeconds: OTP_TTL_MS / 1000,
+        deliveryMode: 'sms',
+      });
+    } catch {
+      otpChallenges.delete(challengeId);
+      return res.status(502).json({
+        ok: false,
+        error: 'SMS service unavailable. Please try again shortly.',
+      });
+    }
+  }
+
+  // Built-in preview delivery when no external SMS provider is configured
+  return res.json({
+    ok: true,
+    challengeId,
+    phone: normalizedPhone,
+    maskedPhone: maskPhoneNumber(normalizedPhone),
+    expiresInSeconds: OTP_TTL_MS / 1000,
+    deliveryMode: 'demo',
+    demoOtp: otpCode,
+  });
+});
+
+app.post('/api/auth/verify-otp', (req, res) => {
+  purgeExpiredOtpChallenges();
+
+  const challengeId =
+    typeof req.body?.challengeId === 'string' ? req.body.challengeId.trim() : '';
+  const normalizedPhone = normalizePhoneInput(req.body?.phone);
+  const otpCode = typeof req.body?.otp === 'string' ? req.body.otp.trim() : '';
+
+  if (!challengeId || !normalizedPhone || !/^\d{6}$/.test(otpCode)) {
+    return res.status(400).json({
+      ok: false,
+      error: 'Please enter the complete 6-digit OTP.',
+    });
+  }
+
+  const challenge = otpChallenges.get(challengeId);
+  if (!challenge || challenge.phone !== normalizedPhone) {
+    return res.status(400).json({
+      ok: false,
+      error: 'OTP session expired or invalid. Please request a new OTP.',
+    });
+  }
+
+  if (Date.now() > challenge.expiresAt) {
+    otpChallenges.delete(challengeId);
+    return res.status(400).json({
+      ok: false,
+      error: 'OTP expired. Please resend a new code.',
+    });
+  }
+
+  challenge.attempts += 1;
+  if (challenge.attempts > OTP_MAX_ATTEMPTS) {
+    otpChallenges.delete(challengeId);
+    return res.status(429).json({
+      ok: false,
+      error: 'Too many incorrect OTP attempts. Please request a new OTP.',
+    });
+  }
+
+  const candidateHash = hashOtpCode(challengeId, otpCode);
+  const expectedBuf = Buffer.from(challenge.codeHash, 'hex');
+  const candidateBuf = Buffer.from(candidateHash, 'hex');
+
+  if (
+    expectedBuf.length !== candidateBuf.length ||
+    !crypto.timingSafeEqual(expectedBuf, candidateBuf)
+  ) {
+    return res.status(401).json({
+      ok: false,
+      error: 'Incorrect OTP. Please check the digits and try again.',
+    });
+  }
+
+  otpChallenges.delete(challengeId);
+  const authToken = issueAuthToken(normalizedPhone);
+
+  return res.json({
+    ok: true,
+    phone: normalizedPhone,
+    maskedPhone: maskPhoneNumber(normalizedPhone),
+    authToken,
   });
 });
 
