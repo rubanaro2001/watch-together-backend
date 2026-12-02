@@ -220,6 +220,8 @@ function getRoomSummary(roomCode, room) {
     isLocked: Boolean(room.isLocked),
     hasVideo: room.hasVideo,
     videoName: room.videoName,
+    sourceType: room.sourceType || 'local',
+    sourceId: room.sourceId || '',
     playbackState: room.playbackState,
   };
 }
@@ -545,6 +547,8 @@ io.on('connection', (socket) => {
       viewers: new Set(),
       hasVideo: false,
       videoName: '',
+      sourceType: 'local',
+      sourceId: '',
       messages: [createSystemMessage(`Room ${roomCode} created. Share the code privately to watch together.`)],
       playbackState: {
         isPlaying: false,
@@ -621,6 +625,8 @@ io.on('connection', (socket) => {
     if (!preserveVideo) {
       room.hasVideo = false;
       room.videoName = '';
+      room.sourceType = 'local';
+      room.sourceId = '';
       room.playbackState = {
         isPlaying: false,
         currentTime: 0,
@@ -829,18 +835,38 @@ io.on('connection', (socket) => {
     }
   });
 
-  socket.on('host-video-ready', ({ videoName } = {}) => {
+  socket.on('host-video-ready', ({ videoName, sourceType = 'local', sourceId = '' } = {}) => {
     const membership = socketRoomMap.get(socket.id);
     if (!membership || membership.role !== 'host') return;
 
     const room = rooms.get(membership.roomCode);
     if (!room) return;
 
+    const allowedSource =
+      sourceType === 'youtube' || sourceType === 'drive' ? sourceType : 'local';
+    const cleanedSourceId =
+      typeof sourceId === 'string' ? sourceId.trim() : '';
+
+    if (allowedSource !== 'local' && !/^[a-zA-Z0-9_-]{6,80}$/.test(cleanedSourceId)) {
+      return;
+    }
+
     room.hasVideo = true;
-    room.videoName = typeof videoName === 'string' ? videoName : '';
+    room.sourceType = allowedSource;
+    room.sourceId = allowedSource === 'local' ? '' : cleanedSourceId;
+    room.videoName = sanitizeLabel(
+      videoName,
+      allowedSource === 'youtube'
+        ? 'YouTube Video'
+        : allowedSource === 'drive'
+        ? 'Google Drive Video'
+        : 'Local Video',
+      120
+    );
     room.playbackState = {
       isPlaying: false,
       currentTime: 0,
+      duration: 0,
       playbackRate: 1,
       updatedAt: Date.now(),
     };
