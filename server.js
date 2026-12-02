@@ -6,7 +6,7 @@ const { Server } = require('socket.io');
 
 const PORT = process.env.PORT || 5000;
 const CLIENT_ORIGIN = process.env.CLIENT_ORIGIN || '*';
-const HOST_RECONNECT_GRACE_MS = Number(process.env.HOST_RECONNECT_GRACE_MS || 60000);
+const HOST_RECONNECT_GRACE_MS = Number(process.env.HOST_RECONNECT_GRACE_MS || 300000);
 
 const app = express();
 app.set('view engine', 'ejs');
@@ -127,7 +127,7 @@ function removeSocketFromRoom(socket, { immediate = false } = {}) {
     pushRoomMessage(
       roomCode,
       room,
-      createSystemMessage('Host refreshed or disconnected. Waiting up to 15s to reconnect...')
+      createSystemMessage('Host refreshed or disconnected. Waiting for host to reconnect...')
     );
     room.closeTimer = setTimeout(() => {
       closeRoom(roomCode, 'The host ended the watch party.');
