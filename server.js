@@ -374,7 +374,7 @@ app.post('/api/auth/request-otp', async (req, res) => {
   }
 
   const challengeId = crypto.randomBytes(16).toString('hex');
-  const otpCode = crypto.randomInt(100000, 1000000).toString();
+  const otpCode = crypto.randomInt(1000, 10000).toString();
   const codeHash = hashOtpCode(challengeId, otpCode);
   otpChallenges.set(challengeId, {
     phone: normalizedPhone,
@@ -415,14 +415,30 @@ app.post('/api/auth/request-otp', async (req, res) => {
     }
   }
 
-  // Built-in preview delivery when no external SMS provider is configured
+  // Real-time in-app toast delivery when no external SMS provider is configured
+  const targetSocketId =
+    typeof req.body?.socketId === 'string' ? req.body.socketId.trim() : '';
+  if (targetSocketId) {
+    const targetSocket = io.sockets.sockets.get(targetSocketId);
+    if (targetSocket) {
+      targetSocket.emit('otp-toast', {
+        challengeId,
+        phone: normalizedPhone,
+        maskedPhone: maskPhoneNumber(normalizedPhone),
+        otp: otpCode,
+        expiresInSeconds: OTP_TTL_MS / 1000,
+      });
+    }
+  }
+
   return res.json({
     ok: true,
     challengeId,
     phone: normalizedPhone,
     maskedPhone: maskPhoneNumber(normalizedPhone),
     expiresInSeconds: OTP_TTL_MS / 1000,
-    deliveryMode: 'demo',
+    deliveryMode: 'toast',
+    otp: otpCode,
     demoOtp: otpCode,
   });
 });
@@ -435,10 +451,10 @@ app.post('/api/auth/verify-otp', (req, res) => {
   const normalizedPhone = normalizePhoneInput(req.body?.phone);
   const otpCode = typeof req.body?.otp === 'string' ? req.body.otp.trim() : '';
 
-  if (!challengeId || !normalizedPhone || !/^\d{6}$/.test(otpCode)) {
+  if (!challengeId || !normalizedPhone || !/^\d{4}$/.test(otpCode)) {
     return res.status(400).json({
       ok: false,
-      error: 'Please enter the complete 6-digit OTP.',
+      error: 'Please enter the complete 4-digit OTP.',
     });
   }
 
