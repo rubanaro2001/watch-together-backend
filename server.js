@@ -835,6 +835,21 @@ io.on('connection', (socket) => {
     }
   });
 
+  socket.on('send-reaction', ({ emoji } = {}) => {
+    const membership = socketRoomMap.get(socket.id);
+    if (!membership) return;
+
+    const allowed = new Set(['🔥', '😂', '❤️', '👏', '😮', '🍿', '👍']);
+    if (typeof emoji !== 'string' || !allowed.has(emoji)) return;
+    if (isRateLimited(chatRateBuckets, socket.id, 30, 10000)) return;
+
+    io.to(membership.roomCode).emit('reaction-burst', {
+      emoji,
+      senderId: socket.id,
+      senderName: membership.displayName || 'Guest',
+    });
+  });
+
   socket.on('host-video-ready', ({ videoName, sourceType = 'local', sourceId = '' } = {}) => {
     const membership = socketRoomMap.get(socket.id);
     if (!membership || membership.role !== 'host') return;
