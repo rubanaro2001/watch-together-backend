@@ -614,6 +614,44 @@ io.on('connection', (socket) => {
     }
   });
 
+  socket.on('update-room-settings', ({ roomName, isPublic } = {}, callback) => {
+    const membership = socketRoomMap.get(socket.id);
+    if (!membership || membership.role !== 'host') {
+      if (typeof callback === 'function') {
+        callback({ ok: false, error: 'Only host can update room settings.' });
+      }
+      return;
+    }
+
+    const room = rooms.get(membership.roomCode);
+    if (!room) {
+      if (typeof callback === 'function') {
+        callback({ ok: false, error: 'Room not found.' });
+      }
+      return;
+    }
+
+    const wasPublic = Boolean(room.isPublic);
+    if (typeof roomName === 'string') {
+      room.roomName = sanitizeLabel(roomName, '', 40);
+    }
+    if (typeof isPublic === 'boolean') {
+      room.isPublic = isPublic;
+    }
+
+    io.to(membership.roomCode).emit(
+      'room-updated',
+      getRoomSummary(membership.roomCode, room)
+    );
+    if (wasPublic || room.isPublic) {
+      io.emit('public-rooms-updated', getPublicRoomsList());
+    }
+
+    if (typeof callback === 'function') {
+      callback({ ok: true, ...getRoomSummary(membership.roomCode, room) });
+    }
+  });
+
   socket.on('rejoin-host', ({ roomCode, hostSecret, displayName, preserveVideo, videoName } = {}, callback) => {
     const normalizedCode = typeof roomCode === 'string' ? roomCode.trim() : '';
     if (!/^\d{4}$/.test(normalizedCode) || !verifyHostSecret(normalizedCode, hostSecret)) {
