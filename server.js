@@ -215,6 +215,8 @@ function getRoomSummary(roomCode, room) {
 
   return {
     roomCode,
+    roomName: room.roomName || '',
+    isPublic: Boolean(room.isPublic),
     viewerCount: room.viewers.size,
     participants,
     isLocked: Boolean(room.isLocked),
@@ -224,6 +226,22 @@ function getRoomSummary(roomCode, room) {
     sourceId: room.sourceId || '',
     playbackState: room.playbackState,
   };
+}
+
+function getPublicRoomsList() {
+  const list = [];
+  for (const [roomCode, room] of rooms.entries()) {
+    if (!room.isPublic || room.isLocked) continue;
+    list.push({
+      roomCode,
+      roomName: room.roomName || `Room ${roomCode}`,
+      hostName: room.hostName || 'Host',
+      viewerCount: room.viewers.size,
+      hasVideo: Boolean(room.hasVideo),
+      sourceType: room.sourceType || 'local',
+    });
+  }
+  return list;
 }
 
 function pushRoomMessage(roomCode, room, message) {
@@ -265,6 +283,9 @@ function closeRoom(roomCode, reasonMessage) {
     }
   }
   rooms.delete(roomCode);
+  if (room.isPublic) {
+    io.emit('public-rooms-updated', getPublicRoomsList());
+  }
   console.log(`Room ${roomCode} closed.`);
 }
 
@@ -525,6 +546,8 @@ io.on('connection', (socket) => {
     }
 
     const displayName = sanitizeLabel(payload.displayName, 'Host', 24);
+    const roomName = sanitizeLabel(payload.roomName, '', 40);
+    const isPublic = Boolean(payload.isPublic);
 
     removeSocketFromRoom(socket, { immediate: true });
 
@@ -541,6 +564,8 @@ io.on('connection', (socket) => {
     const room = {
       hostId: socket.id,
       hostName: displayName,
+      roomName,
+      isPublic,
       hostSecret,
       isLocked: false,
       closeTimer: null,
@@ -549,7 +574,13 @@ io.on('connection', (socket) => {
       videoName: '',
       sourceType: 'local',
       sourceId: '',
-      messages: [createSystemMessage(`Room ${roomCode} created. Share the code privately to watch together.`)],
+      messages: [
+        createSystemMessage(
+          roomName
+            ? `${roomName} (${roomCode}) created. Watch together in sync.`
+            : `Room ${roomCode} created. Share the code privately to watch together.`
+        ),
+      ],
       playbackState: {
         isPlaying: false,
         currentTime: 0,
@@ -563,6 +594,10 @@ io.on('connection', (socket) => {
     socketRoomMap.set(socket.id, { roomCode, role: 'host', displayName });
     socket.join(roomCode);
 
+    if (isPublic) {
+      io.emit('public-rooms-updated', getPublicRoomsList());
+    }
+
     if (typeof callback === 'function') {
       callback({
         ok: true,
@@ -570,6 +605,12 @@ io.on('connection', (socket) => {
         messages: room.messages,
         ...getRoomSummary(roomCode, room),
       });
+    }
+  });
+
+  socket.on('list-public-rooms', (callback) => {
+    if (typeof callback === 'function') {
+      callback({ ok: true, rooms: getPublicRoomsList() });
     }
   });
 
