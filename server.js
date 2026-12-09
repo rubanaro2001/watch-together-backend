@@ -531,6 +531,226 @@ app.post('/api/auth/verify-otp', (req, res) => {
   });
 });
 
+const YOUTUBE_CATEGORY_CONFIG = {
+  movies: { categoryId: '1', searchQuery: 'full movies free official HD' },
+  music: { categoryId: '10', searchQuery: 'official music video 4K' },
+  gaming: { categoryId: '20', searchQuery: 'gaming trailer gameplay 4K' },
+};
+const YOUTUBE_CACHE_TTL_MS = 5 * 60 * 1000;
+const youtubeCache = new Map();
+const youtubeQueryBuckets = new Map();
+
+function formatCompactViews(rawCount) {
+  const num = Number(rawCount);
+  if (!Number.isFinite(num) || num <= 0) return '';
+  if (num >= 1_000_000_000) return `${(num / 1_000_000_000).toFixed(1).replace(/\.0$/, '')}B views`;
+  if (num >= 1_000_000) return `${(num / 1_000_000).toFixed(1).replace(/\.0$/, '')}M views`;
+  if (num >= 1_000) return `${(num / 1_000).toFixed(1).replace(/\.0$/, '')}K views`;
+  return `${num} views`;
+}
+
+function formatIsoDuration(iso) {
+  if (typeof iso !== 'string') return '';
+  const m = iso.match(/PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?/);
+  if (!m) return '';
+  const hrs = Number(m[1] || 0);
+  const mins = Number(m[2] || 0);
+  const secs = Number(m[3] || 0);
+  if (hrs > 0) {
+    return `${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }
+  return `${mins}:${String(secs).padStart(2, '0')}`;
+}
+
+function normalizeYouTubeViewsText(rawText) {
+  if (!rawText || typeof rawText !== 'string') return '';
+  const clean = rawText.trim();
+  if (!clean) return '';
+  return clean.toLowerCase().includes('view') ? clean : `${clean} views`;
+}
+
+function extractVideosFromYtInitialData(data, limit = 20) {
+  const items = [];
+  const seen = new Set();
+  const stack = [data];
+
+  while (stack.length > 0 && items.length < limit) {
+    const node = stack.pop();
+    if (!node || typeof node !== 'object') continue;
+    if (node.videoRenderer && node.videoRenderer.videoId) {
+      const v = node.videoRenderer;
+      const dur = v.lengthText?.simpleText || '';
+      if (dur && !seen.has(v.videoId)) {
+        seen.add(v.videoId);
+        const title =
+          (v.title?.runs || []).map((r) => r.text).join('') ||
+          v.title?.simpleText ||
+          'YouTube Video';
+        const channel =
+          (v.ownerText?.runs || []).map((r) => r.text).join('') ||
+          (v.longBylineText?.runs || []).map((r) => r.text).join('') ||
+          'YouTube';
+        const views = normalizeYouTubeViewsText(
+          v.shortViewCountText?.simpleText || v.viewCountText?.simpleText || ''
+        );
+        const publishedAt = v.publishedTimeText?.simpleText || '';
+        items.push({
+          id: v.videoId,
+          title,
+          channel,
+          views,
+          publishedAt,
+          duration: dur,
+          thumbnail: `https://i.ytimg.com/vi/${v.videoId}/hqdefault.jpg`,
+        });
+      }
+      continue;
+    }
+
+    if (Array.isArray(node)) {
+      for (let i = node.length - 1; i >= 0; i -= 1) {
+        stack.push(node[i]);
+      }
+    } else {
+      const keys = Object.keys(node);
+      for (let i = keys.length - 1; i >= 0; i -= 1) {
+        stack.push(node[keys[i]]);
+      }
+    }
+  }
+
+  return items;
+}
+
+async function fetchYouTubeVideosList({ category = 'movies', query = '' }) {
+  const catKey = YOUTUBE_CATEGORY_CONFIG[category] ? category : 'movies';
+  const cleanQuery = typeof query === 'string' ? query.trim().slice(0, 100) : '';
+  const cacheKey = `${catKey}:${cleanQuery.toLowerCase()}`;
+  const cached = youtubeCache.get(cacheKey);
+  if (cached && Date.now() - cached.ts < YOUTUBE_CACHE_TTL_MS) {
+    return cached.items;
+  }
+
+  const apiKey = process.env.YOUTUBE_API_KEY;
+  let items = [];
+
+  if (apiKey) {
+    try {
+      if (cleanQuery) {
+        const searchUrl = new URL('https://www.googleapis.com/youtube/v3/search');
+        searchUrl.searchParams.set('part', 'snippet');
+        searchUrl.searchParams.set('type', 'video');
+        searchUrl.searchParams.set('maxResults', '18');
+        searchUrl.searchParams.set('q', cleanQuery);
+        searchUrl.searchParams.set('key', apiKey);
+        const sRes = await fetch(searchUrl.toString());
+        const sJson = await sRes.json();
+        const ids = (sJson.items || [])
+          .map((it) => it.id?.videoId)
+          .filter(Boolean);
+        if (ids.length > 0) {
+          const detUrl = new URL('https://www.googleapis.com/youtube/v3/videos');
+          detUrl.searchParams.set('part', 'snippet,contentDetails,statistics');
+          detUrl.searchParams.set('id', ids.join(','));
+          detUrl.searchParams.set('key', apiKey);
+          const dRes = await fetch(detUrl.toString());
+          const dJson = await dRes.json();
+          items = (dJson.items || []).map((v) => ({
+            id: v.id,
+            title: v.snippet?.title || 'YouTube Video',
+            channel: v.snippet?.channelTitle || 'YouTube',
+            views: formatCompactViews(v.statistics?.viewCount),
+            publishedAt: v.snippet?.publishedAt || '',
+            duration: formatIsoDuration(v.contentDetails?.duration),
+            thumbnail:
+              v.snippet?.thumbnails?.high?.url ||
+              `https://i.ytimg.com/vi/${v.id}/hqdefault.jpg`,
+          }));
+        }
+      } else {
+        const popUrl = new URL('https://www.googleapis.com/youtube/v3/videos');
+        popUrl.searchParams.set('part', 'snippet,contentDetails,statistics');
+        popUrl.searchParams.set('chart', 'mostPopular');
+        popUrl.searchParams.set('regionCode', 'US');
+        popUrl.searchParams.set('maxResults', '18');
+        popUrl.searchParams.set(
+          'videoCategoryId',
+          YOUTUBE_CATEGORY_CONFIG[catKey].categoryId
+        );
+        popUrl.searchParams.set('key', apiKey);
+        const pRes = await fetch(popUrl.toString());
+        const pJson = await pRes.json();
+        items = (pJson.items || []).map((v) => ({
+          id: v.id,
+          title: v.snippet?.title || 'YouTube Video',
+          channel: v.snippet?.channelTitle || 'YouTube',
+          views: formatCompactViews(v.statistics?.viewCount),
+          publishedAt: v.snippet?.publishedAt || '',
+          duration: formatIsoDuration(v.contentDetails?.duration),
+          thumbnail:
+            v.snippet?.thumbnails?.high?.url ||
+            `https://i.ytimg.com/vi/${v.id}/hqdefault.jpg`,
+        }));
+      }
+    } catch (apiErr) {
+      console.warn('YouTube Data API fallback triggered:', apiErr.message);
+    }
+  }
+
+  if (items.length === 0) {
+    const effectiveSearch =
+      cleanQuery || YOUTUBE_CATEGORY_CONFIG[catKey].searchQuery;
+    const ytUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent(
+      effectiveSearch
+    )}&hl=en&gl=US`;
+    const pageRes = await fetch(ytUrl, {
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36',
+        'Accept-Language': 'en-US,en;q=0.9',
+      },
+    });
+    const html = await pageRes.text();
+    const match = html.match(/var ytInitialData = (\{.+?\});<\/script>/);
+    if (match && match[1]) {
+      const parsed = JSON.parse(match[1]);
+      items = extractVideosFromYtInitialData(parsed, 18);
+    }
+  }
+
+  if (items.length > 0) {
+    if (youtubeCache.size >= 80) {
+      const oldestKey = youtubeCache.keys().next().value;
+      youtubeCache.delete(oldestKey);
+    }
+    youtubeCache.set(cacheKey, { ts: Date.now(), items });
+  }
+
+  return items;
+}
+
+app.get('/api/youtube/videos', async (req, res) => {
+  const clientIp = getHttpClientIp(req);
+  if (isRateLimited(youtubeQueryBuckets, clientIp, 45, 60000)) {
+    return res.status(429).json({
+      ok: false,
+      error: 'Too many YouTube requests. Please wait a moment.',
+    });
+  }
+
+  const category =
+    typeof req.query.category === 'string' ? req.query.category.toLowerCase() : 'movies';
+  const query = typeof req.query.q === 'string' ? req.query.q : '';
+
+  try {
+    const items = await fetchYouTubeVideosList({ category, query });
+    return res.json({ ok: true, items });
+  } catch (err) {
+    console.warn('YouTube browse error:', err.message);
+    return res.json({ ok: true, items: [] });
+  }
+});
+
 io.on('connection', (socket) => {
   const clientIp = getClientIp(socket);
 
