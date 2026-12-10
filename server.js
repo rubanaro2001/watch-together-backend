@@ -1165,9 +1165,18 @@ io.on('connection', (socket) => {
       return;
     }
 
+    const nextSourceId = allowedSource === 'local' ? '' : cleanedSourceId;
+    // The host re-emits this event with the real YouTube title once the player
+    // reports it. Same source means it is a metadata refresh, not a new video:
+    // keep the existing playback state so viewers are not reset to 00:00.
+    const isSameSource =
+      room.hasVideo &&
+      room.sourceType === allowedSource &&
+      room.sourceId === nextSourceId;
+
     room.hasVideo = true;
     room.sourceType = allowedSource;
-    room.sourceId = allowedSource === 'local' ? '' : cleanedSourceId;
+    room.sourceId = nextSourceId;
     room.videoName = sanitizeLabel(
       videoName,
       allowedSource === 'youtube'
@@ -1177,13 +1186,15 @@ io.on('connection', (socket) => {
         : 'Local Video',
       120
     );
-    room.playbackState = {
-      isPlaying: false,
-      currentTime: 0,
-      duration: 0,
-      playbackRate: 1,
-      updatedAt: Date.now(),
-    };
+    if (!isSameSource) {
+      room.playbackState = {
+        isPlaying: false,
+        currentTime: 0,
+        duration: 0,
+        playbackRate: 1,
+        updatedAt: Date.now(),
+      };
+    }
 
     io.to(membership.roomCode).emit('room-updated', getRoomSummary(membership.roomCode, room));
   });
